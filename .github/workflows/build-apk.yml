@@ -1786,7 +1786,7 @@ jobs:
           grep -n "AppUpd" "$MAIN"
       - run: npx cap sync android
       - name: Raise compileSdk to 35
-        run: sed -i 's/compileSdkVersion = 34/compileSdkVersion = 35/' android/variables.gradle && printf '\nandroid.suppressUnsupportedCompileSdk=35\n' >> android/gradle.properties && grep -n compileSdk android/variables.gradle
+        run: sed -i -e 's/compileSdkVersion = 34/compileSdkVersion = 35/' -e 's/minSdkVersion = 22/minSdkVersion = 23/' android/variables.gradle && printf '\nandroid.suppressUnsupportedCompileSdk=35\n' >> android/gradle.properties && grep -n "SdkVersion" android/variables.gradle
       - name: Build and sign
         run: |
           openssl enc -d -aes-256-cbc -pbkdf2 -in release.keystore.enc -out release.keystore -pass env:KEY_PASS
