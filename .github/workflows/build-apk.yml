@@ -1346,8 +1346,8 @@ jobs:
             }
           }
           UEOF
-                - name: Native activity (edge-to-edge, real fullscreen + rotation)
-                  run: |
+      - name: Native activity (edge-to-edge, real fullscreen + rotation)
+        run: |
           PKG=$(node -p "require('./capacitor.config.json').appId")
           MAIN=$(find android/app/src/main/java -name MainActivity.java | head -1)
           echo "package $PKG;" > "$MAIN"
