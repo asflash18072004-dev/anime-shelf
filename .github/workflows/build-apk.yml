@@ -1785,6 +1785,8 @@ jobs:
           sed -i '/"AnimeDL");/a\              wv.addJavascriptInterface(new AppUpd(this), "AppUpd");' "$MAIN"
           grep -n "AppUpd" "$MAIN"
       - run: npx cap sync android
+      - name: Raise compileSdk to 35
+        run: sed -i 's/compileSdkVersion = 34/compileSdkVersion = 35/' android/variables.gradle && printf '\nandroid.suppressUnsupportedCompileSdk=35\n' >> android/gradle.properties && grep -n compileSdk android/variables.gradle
       - name: Build and sign
         run: |
           openssl enc -d -aes-256-cbc -pbkdf2 -in release.keystore.enc -out release.keystore -pass env:KEY_PASS
