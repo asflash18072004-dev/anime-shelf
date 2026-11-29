@@ -1,6 +1,15 @@
 name: Build APK
 on:
   workflow_dispatch:
+    inputs:
+      native:
+        description: "Native change (new plugin, Java, permissions)? Phones then need the full APK update"
+        type: boolean
+        default: false
+      notes:
+        description: "What's new (shown on the update poster)"
+        type: string
+        default: "Bug fixes and improvements"
 permissions:
   contents: write
 jobs:
@@ -32,10 +41,11 @@ jobs:
       - name: Prepare web files
         run: |
           mkdir -p www
-          cp index.html native.js manifest.webmanifest www/
+          cp index.html native.js update.js manifest.webmanifest www/
           cp -r icons www/
           sed -i -E 's/env\(safe-area-inset-(top|bottom), *0(px)?\)/var(--sa-\1,0px)/g' www/index.html
           echo '<script src="native.js"></script>' >> www/index.html
+          echo "<script>window.AS_VER=${{ github.run_number }};window.AS_REPO='${{ github.repository }}'</script><script src=\"update.js\"></script>" >> www/index.html
           if [ -f google-services.json ]; then sed -i 's/const NB_FCM=false/const NB_FCM=true/' www/index.html; echo "Firebase push: ON"; else echo "Firebase push: off (no google-services.json in the repo)"; fi
       - run: npm install
       - name: Notification plugin
@@ -43,10 +53,20 @@ jobs:
           V=$(node -p "require('@capacitor/core/package.json').version.split('.')[0]")
           npm install @capacitor/local-notifications@$V
           if [ -f google-services.json ]; then npm install @capacitor/push-notifications@$V; fi
+      - name: Web-update plugin (manual mode, no Capgo cloud)
+        run: |
+          npm install @capgo/capacitor-updater@6.53.0
+          node -e "const f='capacitor.config.json',c=JSON.parse(require('fs').readFileSync(f,'utf8'));c.plugins=c.plugins||{};c.plugins.CapacitorUpdater={autoUpdate:false,resetWhenUpdate:true};require('fs').writeFileSync(f,JSON.stringify(c,null,2))"
+          cat capacitor.config.json
       - run: npx cap add android
       - name: Firebase config (only if google-services.json exists)
         run: |
           if [ -f google-services.json ]; then cp google-services.json android/app/google-services.json; echo "google-services.json copied"; fi
+      - name: Version number (every build gets a higher one, needed for APK updates)
+        run: |
+          N=${{ github.run_number }}
+          sed -i "s/versionCode 1\$/versionCode $N/; s/versionName \"1.0\"/versionName \"1.0.$N\"/" android/app/build.gradle
+          grep -n "versionCode\|versionName" android/app/build.gradle
       - name: App icon (from icon-192.png)
         continue-on-error: true
         run: |
@@ -97,6 +117,7 @@ jobs:
           if ! grep -q FOREGROUND_SERVICE_DATA_SYNC "$M"; then
             sed -i 's#</manifest>#<uses-permission android:name="android.permission.FOREGROUND_SERVICE"/><uses-permission android:name="android.permission.FOREGROUND_SERVICE_DATA_SYNC"/><uses-permission android:name="android.permission.POST_NOTIFICATIONS"/><uses-permission android:name="android.permission.WAKE_LOCK"/></manifest>#' "$M"
           fi
+          grep -q REQUEST_INSTALL_PACKAGES "$M" || sed -i 's#</manifest>#<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/></manifest>#' "$M"
           grep -q DownloadService "$M" || sed -i "s#</application>#<service android:name=\"$PKG.DownloadService\" android:exported=\"false\" android:foregroundServiceType=\"dataSync\"/></application>#" "$M"
           cat "$M"
       - name: Episode downloader (AnimeDL.java)
@@ -214,7 +235,7 @@ jobs:
               }
             }
 
-            @JavascriptInterface
+                        @JavascriptInterface
             public String status(String id) {
               Job j = jobs.get(safe(id));
               if (j == null) {
@@ -469,7 +490,7 @@ jobs:
               }
             }
 
-            /* import step 1: look into the folder and list what can be imported (nothing is copied yet) */
+                        /* import step 1: look into the folder and list what can be imported (nothing is copied yet) */
             private static void doScan(Uri tree) throws Exception {
               Context c = appCtx;
               ContentResolver cr = c.getContentResolver();
@@ -730,7 +751,7 @@ jobs:
                 }
               }
             }
-                        /* ================= local file server (Range aware) ================= */
+                                    /* ================= local file server (Range aware) ================= */
                                     private static synchronized void startServer(final Context c) {
               if (srv != null) return;
               try {
@@ -891,7 +912,7 @@ jobs:
               return null;
             }
 
-            private static void handleAg(Socket s, OutputStream o, Uri q, String range, String method) throws Exception {
+                        private static void handleAg(Socket s, OutputStream o, Uri q, String range, String method) throws Exception {
               final String tgt = q.getQueryParameter("u");
               final String ref = q.getQueryParameter("r");
               final String ua = q.getQueryParameter("ua");
@@ -1097,7 +1118,7 @@ jobs:
             }
           }
           JEOF
-          echo "package $PKG;" > "$DIR/DownloadService.java"
+                    echo "package $PKG;" > "$DIR/DownloadService.java"
           cat >> "$DIR/DownloadService.java" <<'SEOF'
 
           import android.app.Notification;
@@ -1217,7 +1238,115 @@ jobs:
             public IBinder onBind(Intent intent) { return null; }
           }
           SEOF
-      - name: Native activity (edge-to-edge, real fullscreen + rotation)
+      - name: APK self-update helper (AppUpd.java)
+        run: |
+          PKG=$(node -p "require('./capacitor.config.json').appId")
+          MAIN=$(find android/app/src/main/java -name MainActivity.java | head -1)
+          DIR=$(dirname "$MAIN")
+          echo "package $PKG;" > "$DIR/AppUpd.java"
+          cat >> "$DIR/AppUpd.java" <<'UEOF'
+
+          import android.content.Context;
+          import android.content.Intent;
+          import android.net.Uri;
+          import android.os.Build;
+          import android.provider.Settings;
+          import android.webkit.JavascriptInterface;
+          import androidx.core.content.FileProvider;
+          import java.io.File;
+          import java.io.FileOutputStream;
+          import java.io.InputStream;
+          import java.net.HttpURLConnection;
+          import java.net.URL;
+
+          /* Downloads the new APK and opens Android's installer (the user taps Install) */
+          public class AppUpd {
+            private final Context ctx;
+            private volatile String st = "none", err = "";
+            private volatile long got = 0, total = 0;
+
+            public AppUpd(Context c) { ctx = c.getApplicationContext(); }
+
+            private File apk() {
+              File d = new File(ctx.getCacheDir(), "upd");
+              if (!d.exists()) d.mkdirs();
+              return new File(d, "update.apk");
+            }
+
+            @JavascriptInterface public boolean ok() { return true; }
+
+            @JavascriptInterface
+            public boolean canInstall() {
+              return Build.VERSION.SDK_INT < 26 || ctx.getPackageManager().canRequestPackageInstalls();
+            }
+
+            @JavascriptInterface
+            public void askInstallPerm() {
+              try {
+                Intent i = new Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:" + ctx.getPackageName()));
+                i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(i);
+              } catch (Throwable ignored) { }
+            }
+
+            @JavascriptInterface
+            public String download(final String url) {
+              if ("run".equals(st)) return "busy";
+              st = "run"; err = ""; got = 0; total = 0;
+              new Thread(new Runnable() {
+                public void run() {
+                  File f = apk(), tmp = new File(f.getParentFile(), "update.part");
+                  HttpURLConnection c = null;
+                  try {
+                    c = (HttpURLConnection) new URL(url).openConnection();
+                    c.setConnectTimeout(15000);
+                    c.setReadTimeout(30000);
+                    c.setInstanceFollowRedirects(true);
+                    if (c.getResponseCode() != 200) throw new Exception("http " + c.getResponseCode());
+                    total = c.getContentLengthLong();
+                    InputStream in = c.getInputStream();
+                    FileOutputStream out = new FileOutputStream(tmp);
+                    byte[] b = new byte[64 * 1024];
+                    int r;
+                    while ((r = in.read(b)) > 0) { out.write(b, 0, r); got += r; }
+                    out.flush(); out.close(); in.close();
+                    if (total > 0 && tmp.length() != total) throw new Exception("incomplete download");
+                    if (f.exists()) f.delete();
+                    if (!tmp.renameTo(f)) throw new Exception("rename failed");
+                    st = "ok";
+                  } catch (Throwable t) {
+                    err = String.valueOf(t.getMessage() != null ? t.getMessage() : t);
+                    try { tmp.delete(); } catch (Throwable ignored) { }
+                    st = "fail";
+                  } finally {
+                    if (c != null) { try { c.disconnect(); } catch (Throwable ignored) { } }
+                  }
+                }
+              }, "app-upd").start();
+              return "ok";
+            }
+
+            @JavascriptInterface
+            public String status() {
+              return "{\"st\":\"" + st + "\",\"got\":" + got + ",\"total\":" + total + ",\"err\":\"" + err.replace("\\", " ").replace("\"", "'") + "\"}";
+            }
+
+            @JavascriptInterface
+            public String install() {
+              try {
+                File f = apk();
+                if (!f.exists()) return "missing";
+                Uri u = FileProvider.getUriForFile(ctx, ctx.getPackageName() + ".fileprovider", f);
+                Intent i = new Intent(Intent.ACTION_VIEW);
+                i.setDataAndType(u, "application/vnd.android.package-archive");
+                i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION | Intent.FLAG_ACTIVITY_NEW_TASK);
+                ctx.startActivity(i);
+                return "ok";
+              } catch (Throwable t) { return "error: " + t; }
+            }
+          }
+          UEOF
+                - name: Native activity (edge-to-edge, real fullscreen + rotation)
         run: |
           PKG=$(node -p "require('./capacitor.config.json').appId")
           MAIN=$(find android/app/src/main/java -name MainActivity.java | head -1)
@@ -1467,7 +1596,7 @@ jobs:
               };
             }
 
-            private WebResourceResponse agOpen(String target, String ref, String ua, String range, int connectMs) {
+                        private WebResourceResponse agOpen(String target, String ref, String ua, String range, int connectMs) {
               try {
                 if (target == null || !(target.startsWith("https://") || target.startsWith("http://"))) return null;
                 long s = 0, e = -1;
@@ -1653,6 +1782,8 @@ jobs:
             }
           }
           EOF
+          sed -i '/"AnimeDL");/a\              wv.addJavascriptInterface(new AppUpd(this), "AppUpd");' "$MAIN"
+          grep -n "AppUpd" "$MAIN"
       - run: npx cap sync android
       - name: Build and sign
         run: |
@@ -1665,3 +1796,21 @@ jobs:
         with:
           name: AnimeShelf-apk
           path: AnimeShelf.apk
+      - name: Publish release (APK + web bundle + version.json) for in-app updates
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NATIVE: ${{ inputs.native }}
+          NOTES: ${{ inputs.notes }}
+        run: |
+          N=${{ github.run_number }}
+          REPO=${{ github.repository }}
+          if [ "$NATIVE" = "true" ]; then
+            MIN=$N
+          else
+            MIN=$(curl -fsL "https://github.com/$REPO/releases/latest/download/version.json" | node -p "JSON.parse(require('fs').readFileSync(0,'utf8')).minApk" 2>/dev/null || echo $N)
+          fi
+          (cd www && zip -qr ../www.zip .)
+          node -e "require('fs').writeFileSync('version.json',JSON.stringify({versionCode:$N,versionName:'1.0.$N',minApk:$MIN,notes:process.env.NOTES,apkUrl:'https://github.com/$REPO/releases/download/v$N/AnimeShelf.apk',zipUrl:'https://github.com/$REPO/releases/download/v$N/www.zip'}))"
+          cat version.json
+          gh release create "v$N" AnimeShelf.apk www.zip version.json --title "Anime Shelf 1.0.$N" --notes "$NOTES" --latest
+            
