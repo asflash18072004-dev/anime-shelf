@@ -417,7 +417,15 @@ jobs:
               String rootId = DocumentsContract.getTreeDocumentId(tree);
               Uri root = DocumentsContract.buildDocumentUriUsingTree(tree, rootId);
               String subId = null;
-              for (String[] k : xfKids(cr, tree, rootId)) if (xfIsDir(k) && XF_FOLDER.equals(k[1])) { subId = k[0]; break; }
+              String rootName = null;
+              Cursor rc = null;
+              try {
+                rc = cr.query(root, new String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME}, null, null, null);
+                if (rc != null && rc.moveToFirst()) rootName = rc.getString(0);
+              } catch (Throwable ignored) {
+              } finally { if (rc != null) rc.close(); }
+              if (XF_FOLDER.equals(rootName)) subId = rootId;
+              else for (String[] k : xfKids(cr, tree, rootId)) if (xfIsDir(k) && XF_FOLDER.equals(k[1])) { subId = k[0]; break; }
               Uri sub;
               if (subId == null) {
                 sub = DocumentsContract.createDocument(cr, root, DocumentsContract.Document.MIME_TYPE_DIR, XF_FOLDER);
@@ -446,7 +454,7 @@ jobs:
                     if (Long.parseLong(k[3]) == f.length()) same = true;
                     else { try { DocumentsContract.deleteDocument(cr, DocumentsContract.buildDocumentUriUsingTree(tree, k[0])); } catch (Throwable ignored) { } }
                   }
-                  if (same) { xSkip++; continue; }
+                  if (same) { xSkip++; try { f.delete(); } catch (Throwable ignored) { } continue; }
                   todo.add(f); todoName.add(out); total += f.length();
                 }
               }
@@ -458,15 +466,17 @@ jobs:
                 Uri dst = DocumentsContract.createDocument(cr, sub, "video/mp4", todoName.get(i));
                 if (dst == null) { xBad++; continue; }
                 boolean ok = false;
+                long written = 0;
                 InputStream in = null; OutputStream out = null;
                 try {
                   in = new FileInputStream(f);
                   out = cr.openOutputStream(dst);
                   if (out == null) throw new IOException("cannot write");
                   int r;
-                  while (!xCancel && (r = in.read(buf)) > 0) { out.write(buf, 0, r); xGot.addAndGet(r); }
+                  while (!xCancel && (r = in.read(buf)) > 0) { out.write(buf, 0, r); xGot.addAndGet(r); written += r; }
                   out.flush();
-                  ok = !xCancel;
+                  ok = !xCancel && written == f.length();
+                  if (!xCancel && !ok) xBad++;
                 } catch (Throwable t) {
                   xBad++;
                 } finally {
@@ -474,19 +484,64 @@ jobs:
                   try { if (out != null) out.close(); } catch (Throwable ignored) { }
                   if (!ok) { try { DocumentsContract.deleteDocument(cr, dst); } catch (Throwable ignored) { } }
                 }
-                if (ok) xDone++;
+                if (ok) {
+                  xDone++;
+                  try { f.delete(); } catch (Throwable ignored) { }
+                }
               }
-              if (xCancel) return;
-              /* the list of what these files are (title, episode, ...), so the app can rebuild its Downloads list without the cloud */
-              if (xPayload.length() > 0) {
-                for (String[] k : xfKids(cr, tree, subId)) {
-                  if (XF_MANIFEST.equals(k[1])) { try { DocumentsContract.deleteDocument(cr, DocumentsContract.buildDocumentUriUsingTree(tree, k[0])); } catch (Throwable ignored) { } }
-                }
-                Uri m = DocumentsContract.createDocument(cr, sub, "application/json", XF_MANIFEST);
-                if (m != null) {
-                  OutputStream mo = cr.openOutputStream(m);
-                  try { if (mo != null) mo.write(xPayload.getBytes("UTF-8")); } finally { if (mo != null) mo.close(); }
-                }
+                            try { xfWriteManifest(cr, tree, sub, subId); } catch (Throwable ignored) { }
+            }
+
+            private static void xfWriteManifest(ContentResolver cr, Uri tree, Uri sub, String subId) throws Exception {
+              if (xPayload.length() == 0) return;
+              JSONObject now = new JSONObject(xPayload);
+              JSONObject names = now.optJSONObject("names"); if (names == null) names = new JSONObject();
+              JSONArray recs = now.optJSONArray("records"); if (recs == null) recs = new JSONArray();
+              List<String[]> kids = xfKids(cr, tree, subId);
+              java.util.HashSet<String> inFolder = new java.util.HashSet<>();
+              for (String[] k : kids) { if (!xfIsDir(k)) { String id = xfId(k[1]); if (id != null && k[1].endsWith(".mp4")) inFolder.add(safe(id)); } }
+              JSONObject outNames = new JSONObject();
+              JSONArray outRecs = new JSONArray();
+              java.util.HashSet<String> seen = new java.util.HashSet<>();
+              for (int i = 0; i < recs.length(); i++) {
+                JSONObject r = recs.optJSONObject(i); if (r == null) continue;
+                String id = safe(r.optString("dlid", ""));
+                if (id.length() == 0 || !inFolder.contains(id) || !seen.add(id)) continue;
+                outRecs.put(r);
+              }
+              java.util.Iterator<String> nk = names.keys();
+              while (nk.hasNext()) { String id = nk.next(); if (inFolder.contains(id)) outNames.put(id, names.getString(id)); }
+              for (String[] k : kids) {
+                if (!XF_MANIFEST.equals(k[1])) continue;
+                InputStream mi = null;
+                try {
+                  mi = cr.openInputStream(DocumentsContract.buildDocumentUriUsingTree(tree, k[0]));
+                  java.io.ByteArrayOutputStream bo = new java.io.ByteArrayOutputStream();
+                  byte[] b = new byte[16384]; int r; long n = 0;
+                  while (mi != null && (r = mi.read(b)) > 0 && n < 8L * 1024 * 1024) { bo.write(b, 0, r); n += r; }
+                  JSONObject old = new JSONObject(bo.toString("UTF-8"));
+                  JSONArray orr = old.optJSONArray("records");
+                  for (int i = 0; orr != null && i < orr.length(); i++) {
+                    JSONObject r2 = orr.optJSONObject(i); if (r2 == null) continue;
+                    String id = safe(r2.optString("dlid", ""));
+                    if (id.length() == 0 || !inFolder.contains(id) || !seen.add(id)) continue;
+                    outRecs.put(r2);
+                  }
+                  JSONObject on = old.optJSONObject("names");
+                  if (on != null) { java.util.Iterator<String> ok2 = on.keys(); while (ok2.hasNext()) { String id = ok2.next(); if (inFolder.contains(id) && !outNames.has(id)) outNames.put(id, on.getString(id)); } }
+                } catch (Throwable ignored) {
+                } finally { try { if (mi != null) mi.close(); } catch (Throwable ignored) { } }
+              }
+              for (String[] k : kids) {
+                if (XF_MANIFEST.equals(k[1])) { try { DocumentsContract.deleteDocument(cr, DocumentsContract.buildDocumentUriUsingTree(tree, k[0])); } catch (Throwable ignored) { } }
+              }
+              if (outRecs.length() == 0 && outNames.length() == 0) return;
+              JSONObject res = new JSONObject();
+              res.put("v", 1); res.put("names", outNames); res.put("records", outRecs);
+              Uri m = DocumentsContract.createDocument(cr, sub, "application/json", XF_MANIFEST);
+              if (m != null) {
+                OutputStream mo = cr.openOutputStream(m);
+                try { if (mo != null) mo.write(res.toString().getBytes("UTF-8")); } finally { if (mo != null) mo.close(); }
               }
             }
 
