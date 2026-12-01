@@ -2271,6 +2271,46 @@ jobs:
               open(m, 'w').write(s)
           print('manifest ok')
           PY
+      - name: Ad block 3/3 (Disconnect button via broadcast)
+        run: |
+          PKG=$(node -p "require('./capacitor.config.json').appId")
+          MAIN=$(find android/app/src/main/java -name MainActivity.java | head -1)
+          DIR=$(dirname "$MAIN")
+          echo "package $PKG;" > "$DIR/AdVpnStopReceiver.java"
+          cat >> "$DIR/AdVpnStopReceiver.java" <<'SRCEOF'
+
+          import android.content.BroadcastReceiver;
+          import android.content.Context;
+          import android.content.Intent;
+
+          /* Disconnect button of the Ad block notification: works with the app closed and never opens the app. */
+          public class AdVpnStopReceiver extends BroadcastReceiver {
+            @Override
+            public void onReceive(Context c, Intent i) {
+              try { c.getSharedPreferences("adblock", 0).edit().putBoolean("wanted", false).commit(); } catch (Throwable ignored) { }
+              AdVpnService s = AdVpnService.inst;
+              if (s != null) { try { s.shutdown(); } catch (Throwable ignored) { } }
+              else { try { c.stopService(new Intent(c, AdVpnService.class)); } catch (Throwable ignored) { } }
+            }
+          }
+          SRCEOF
+          DIR="$DIR" PKG="$PKG" python3 - <<'PY'
+          import os
+          f = os.environ['DIR'] + '/AdVpnService.java'
+          s = open(f).read()
+          a1 = 'new Intent(this, AdVpnService.class).setAction("stop");'
+          b1 = 'new Intent(this, AdVpnStopReceiver.class).setAction("stop");'
+          a2 = 'PendingIntent.getService(this, 1, stopI,'
+          b2 = 'PendingIntent.getBroadcast(this, 1, stopI,'
+          assert s.count(a1) == 1 and s.count(a2) == 1, 'Disconnect lines not found'
+          open(f, 'w').write(s.replace(a1, b1).replace(a2, b2))
+          m = 'android/app/src/main/AndroidManifest.xml'
+          x = open(m).read()
+          if 'AdVpnStopReceiver' not in x:
+              r = '<receiver android:name="%s.AdVpnStopReceiver" android:exported="false"/>' % os.environ['PKG']
+              open(m, 'w').write(x.replace('</application>', r + '</application>'))
+          print('disconnect receiver ok')
+          PY
       - name: Build and sign
         run: |
           openssl enc -d -aes-256-cbc -pbkdf2 -in release.keystore.enc -out release.keystore -pass env:KEY_PASS
