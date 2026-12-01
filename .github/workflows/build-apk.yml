@@ -1870,6 +1870,9 @@ jobs:
           import android.net.VpnService;
           import android.os.Build;
           import android.os.ParcelFileDescriptor;
+          import android.system.Os;
+          import android.system.OsConstants;
+          import android.system.StructPollfd;
           import java.io.ByteArrayOutputStream;
           import java.io.FileInputStream;
           import java.io.FileOutputStream;
@@ -1991,8 +1994,18 @@ jobs:
               final FileInputStream in = new FileInputStream(t.getFileDescriptor());
               final FileOutputStream out = new FileOutputStream(t.getFileDescriptor());
               byte[] buf = new byte[32767];
+              StructPollfd[] pfd = new StructPollfd[]{new StructPollfd()};
+              pfd[0].fd = t.getFileDescriptor();
+              pfd[0].events = (short) OsConstants.POLLIN;
               try {
                 while (!stop) {
+                  pfd[0].revents = 0;
+                  int r = Os.poll(pfd, 500);   /* wakes every 0.5 s, so Turn off / Disconnect can always stop it */
+                  if (r <= 0) continue;
+                  if ((pfd[0].revents & OsConstants.POLLIN) == 0) {
+                    if ((pfd[0].revents & (OsConstants.POLLERR | OsConstants.POLLHUP | OsConstants.POLLNVAL)) != 0) break;
+                    continue;
+                  }
                   int n = in.read(buf);
                   if (n < 0) break;
                   if (n == 0) continue;
@@ -2000,6 +2013,7 @@ jobs:
                 }
               } catch (Throwable ignored) {
               }
+              try { t.close(); } catch (Throwable ignored) { }
               if (!stop) { running = false; stopSelf(); }
             }
 
