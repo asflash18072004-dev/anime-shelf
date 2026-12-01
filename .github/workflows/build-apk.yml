@@ -1941,6 +1941,7 @@ jobs:
               lastErr = "";
               running = true;
               pool = Executors.newFixedThreadPool(8);
+              AdBlock.fixNet();
               final ParcelFileDescriptor t = tun;
               Thread th = new Thread(new Runnable() { public void run() { loop(t); } }, "advpn");
               th.setDaemon(true);
@@ -1975,6 +1976,7 @@ jobs:
 
             /* closing the tunnel is what really turns the VPN off */
             void shutdown() {
+            AdBlock.fixNet();
               stop = true;
               running = false;
               try { if (pool != null) pool.shutdownNow(); } catch (Throwable ignored) { }
@@ -2173,9 +2175,31 @@ jobs:
             private static volatile boolean denied = false;
             private static Context appCtx;
             private final Context ctx;
+            public static volatile android.webkit.WebView wv;
 
             public AdBlock(Context c) { ctx = c.getApplicationContext(); appCtx = ctx; }
 
+            /* after the VPN starts or stops, tell the WebView the network is available again (otherwise it can stay stuck on "offline") */
+            public static void fixNet() {
+              final android.webkit.WebView w = wv;
+              if (w == null) return;
+              Handler h = new Handler(Looper.getMainLooper());
+              Runnable r = new Runnable() {
+                public void run() {
+                  boolean up = true;
+                  try {
+                    android.net.ConnectivityManager cm = (android.net.ConnectivityManager) appCtx.getSystemService(Context.CONNECTIVITY_SERVICE);
+                    android.net.Network n = cm.getActiveNetwork();
+                    android.net.NetworkCapabilities nc = n == null ? null : cm.getNetworkCapabilities(n);
+                    up = nc != null && nc.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET);
+                  } catch (Throwable ignored) { }
+                  try { if (up) w.setNetworkAvailable(true); } catch (Throwable ignored) { }
+                }
+              };
+              h.postDelayed(r, 700);
+              h.postDelayed(r, 2500);
+              h.postDelayed(r, 6000);
+            }
             /* called with the result of Android's "allow VPN" dialog */
             public static void onResult(int code) {
               if (code == Activity.RESULT_OK) { denied = false; begin(appCtx); } else denied = true;
@@ -2230,7 +2254,7 @@ jobs:
           }
           ABEOF
           sed -i '/AnimeDL.picker = mode/a\              AdBlock.launcher = registerForActivityResult(new androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult(), r -> AdBlock.onResult(r.getResultCode()));' "$MAIN"
-          sed -i '/"AnimeDL");/a\              wv.addJavascriptInterface(new AdBlock(this), "AdBlock");' "$MAIN"
+          sed -i '/"AnimeDL");/a\              wv.addJavascriptInterface(new AdBlock(this), "AdBlock"); AdBlock.wv = wv;' "$MAIN"
           grep -n "AdBlock" "$MAIN"
           PKG="$PKG" python3 - <<'PY'
           import os
@@ -2240,7 +2264,7 @@ jobs:
               svc = '<service android:name="%s.AdVpnService" android:permission="android.permission.BIND_VPN_SERVICE" android:foregroundServiceType="specialUse" android:exported="false"><property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="vpn"/><intent-filter><action android:name="android.net.VpnService"/></intent-filter></service>' % os.environ['PKG']
               s = s.replace('</application>', svc + '</application>')
               perms = ''
-              for p in ('FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_SPECIAL_USE', 'POST_NOTIFICATIONS'):
+              for p in ('FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_SPECIAL_USE', 'POST_NOTIFICATIONS', 'ACCESS_NETWORK_STATE'):
                   if 'android.permission.' + p + '"' not in s:
                       perms += '<uses-permission android:name="android.permission.' + p + '"/>'
               s = s.replace('</manifest>', perms + '</manifest>')
