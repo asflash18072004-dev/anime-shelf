@@ -1906,12 +1906,14 @@ jobs:
             private ParcelFileDescriptor tun;
             private volatile boolean stop = false;
             private ExecutorService pool;
+            static volatile AdVpnService inst;
 
             @Override
             public int onStartCommand(Intent intent, int flags, int startId) {
+            inst = this;
               if (intent != null && "stop".equals(intent.getAction())) {   /* Disconnect button in the notification */
                 getSharedPreferences("adblock", 0).edit().putBoolean("wanted", false).apply();
-                stopSelf();
+                shutdown();
                 return START_NOT_STICKY;
               }
               if (intent == null && !getSharedPreferences("adblock", 0).getBoolean("wanted", false)) {
@@ -1971,14 +1973,21 @@ jobs:
               } catch (Throwable ignored) { }   /* if Android refuses, the VPN still works, just without the notification */
             }
 
-            @Override
-            public void onDestroy() {
-              try { stopForeground(true); } catch (Throwable ignored) { }
+            /* closing the tunnel is what really turns the VPN off */
+            void shutdown() {
               stop = true;
               running = false;
               try { if (pool != null) pool.shutdownNow(); } catch (Throwable ignored) { }
               try { if (tun != null) tun.close(); } catch (Throwable ignored) { }
               tun = null;
+              try { stopForeground(true); } catch (Throwable ignored) { }
+              stopSelf();
+            }
+
+            @Override
+            public void onDestroy() {
+              shutdown();
+              inst = null;
               super.onDestroy();
             }
 
@@ -2198,7 +2207,9 @@ jobs:
             @JavascriptInterface
             public void stop() {
               ctx.getSharedPreferences("adblock", 0).edit().putBoolean("wanted", false).apply();
-              try { ctx.stopService(new Intent(ctx, AdVpnService.class)); } catch (Throwable ignored) { }
+              AdVpnService s = AdVpnService.inst;
+              if (s != null) s.shutdown();
+              else try { ctx.startService(new Intent(ctx, AdVpnService.class).setAction("stop")); } catch (Throwable ignored) { }
             }
 
             /* app start: if it was on before and Android has no permission dialog to show, switch it back on quietly */
