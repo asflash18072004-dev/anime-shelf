@@ -1852,6 +1852,376 @@ jobs:
       - run: npx cap sync android
       - name: Raise compileSdk to 35
         run: sed -i -e 's/compileSdkVersion = 34/compileSdkVersion = 35/' -e 's/minSdkVersion = 22/minSdkVersion = 23/' android/variables.gradle && printf '\nandroid.suppressUnsupportedCompileSdk=35\n' >> android/gradle.properties && grep -n "SdkVersion" android/variables.gradle
+      - name: Ad block 1/2 (AdVpnService.java)
+        run: |
+          PKG=$(node -p "require('./capacitor.config.json').appId")
+          MAIN=$(find android/app/src/main/java -name MainActivity.java | head -1)
+          DIR=$(dirname "$MAIN")
+          echo "package $PKG;" > "$DIR/AdVpnService.java"
+          cat >> "$DIR/AdVpnService.java" <<'ADVEOF'
+
+          import android.app.Notification;
+          import android.app.NotificationChannel;
+          import android.app.NotificationManager;
+          import android.app.PendingIntent;
+          import android.content.Intent;
+          import android.content.pm.ServiceInfo;
+          import androidx.core.app.NotificationCompat;
+          import android.net.VpnService;
+          import android.os.Build;
+          import android.os.ParcelFileDescriptor;
+          import java.io.ByteArrayOutputStream;
+          import java.io.FileInputStream;
+          import java.io.FileOutputStream;
+          import java.io.IOException;
+          import java.io.InputStream;
+          import java.io.OutputStream;
+          import java.net.InetAddress;
+          import java.net.Socket;
+          import java.net.URL;
+          import java.util.Arrays;
+          import java.util.Collections;
+          import java.util.concurrent.ExecutorService;
+          import java.util.concurrent.Executors;
+          import javax.net.ssl.HttpsURLConnection;
+          import javax.net.ssl.HostnameVerifier;
+          import javax.net.ssl.SNIHostName;
+          import javax.net.ssl.SSLParameters;
+          import javax.net.ssl.SSLSession;
+          import javax.net.ssl.SSLSocket;
+          import javax.net.ssl.SSLSocketFactory;
+
+          /* Local DNS-only VPN: only traffic to the fake DNS address 10.111.222.1 enters the tunnel (everything else
+             goes out normally). Each DNS query is sent to AdGuard DNS over HTTPS (DoH); AdGuard answers 0.0.0.0 for ads. */
+          public class AdVpnService extends VpnService {
+            static volatile boolean running = false;
+            static volatile String lastErr = "";
+            private static final byte[] FAKE = new byte[]{10, 111, (byte) 222, 1};
+            private static final String HOST = "dns.adguard-dns.com";
+            private static final String[] IPS = {"94.140.14.14", "94.140.15.15"};
+
+            private ParcelFileDescriptor tun;
+            private volatile boolean stop = false;
+            private ExecutorService pool;
+
+            @Override
+            public int onStartCommand(Intent intent, int flags, int startId) {
+              if (intent != null && "stop".equals(intent.getAction())) {   /* Disconnect button in the notification */
+                getSharedPreferences("adblock", 0).edit().putBoolean("wanted", false).apply();
+                stopSelf();
+                return START_NOT_STICKY;
+              }
+              if (intent == null && !getSharedPreferences("adblock", 0).getBoolean("wanted", false)) {
+                stopSelf();
+                return START_NOT_STICKY;
+              }
+              goForeground();
+              if (running) return START_STICKY;
+              try {
+                Builder b = new Builder()
+                  .setSession("Anime Shelf Ad Block")
+                  .addAddress("10.111.222.2", 32)
+                  .addDnsServer("10.111.222.1")
+                  .addRoute("10.111.222.1", 32)
+                  .setMtu(1500)
+                  .setBlocking(true);
+                tun = b.establish();
+                if (tun == null) { lastErr = "VPN permission missing"; stopSelf(); return START_NOT_STICKY; }
+              } catch (Throwable t) {
+                lastErr = String.valueOf(t.getMessage() != null ? t.getMessage() : t);
+                stopSelf();
+                return START_NOT_STICKY;
+              }
+              stop = false;
+              lastErr = "";
+              running = true;
+              pool = Executors.newFixedThreadPool(8);
+              final ParcelFileDescriptor t = tun;
+              Thread th = new Thread(new Runnable() { public void run() { loop(t); } }, "advpn");
+              th.setDaemon(true);
+              th.start();
+              return START_STICKY;
+            }
+
+            /* lingering notification (like other VPN apps): keeps the VPN alive after the app is closed, has a Disconnect button */
+            private void goForeground() {
+              try {
+                NotificationManager nm = (NotificationManager) getSystemService(NOTIFICATION_SERVICE);
+                if (Build.VERSION.SDK_INT >= 26 && nm != null && nm.getNotificationChannel("adblock") == null) {
+                  nm.createNotificationChannel(new NotificationChannel("adblock", "Ad block", NotificationManager.IMPORTANCE_LOW));
+                }
+                Intent stopI = new Intent(this, AdVpnService.class).setAction("stop");
+                PendingIntent stopP = PendingIntent.getService(this, 1, stopI, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT);
+                NotificationCompat.Builder b = new NotificationCompat.Builder(this, "adblock")
+                  .setSmallIcon(android.R.drawable.ic_lock_lock)
+                  .setContentTitle("Ad block is on")
+                  .setContentText("AdGuard DNS is protecting this phone")
+                  .setOngoing(true)
+                  .setOnlyAlertOnce(true)
+                  .setPriority(NotificationCompat.PRIORITY_LOW)
+                  .addAction(0, "Disconnect", stopP);
+                Intent li = getPackageManager().getLaunchIntentForPackage(getPackageName());
+                if (li != null) b.setContentIntent(PendingIntent.getActivity(this, 0, li, PendingIntent.FLAG_IMMUTABLE | PendingIntent.FLAG_UPDATE_CURRENT));
+                Notification n = b.build();
+                if (Build.VERSION.SDK_INT >= 34) startForeground(7711, n, ServiceInfo.FOREGROUND_SERVICE_TYPE_SPECIAL_USE);
+                else startForeground(7711, n);
+              } catch (Throwable ignored) { }   /* if Android refuses, the VPN still works, just without the notification */
+            }
+
+            @Override
+            public void onDestroy() {
+              try { stopForeground(true); } catch (Throwable ignored) { }
+              stop = true;
+              running = false;
+              try { if (pool != null) pool.shutdownNow(); } catch (Throwable ignored) { }
+              try { if (tun != null) tun.close(); } catch (Throwable ignored) { }
+              tun = null;
+              super.onDestroy();
+            }
+
+            /* another VPN app took over, or the user revoked it in Android settings */
+            @Override
+            public void onRevoke() {
+              getSharedPreferences("adblock", 0).edit().putBoolean("wanted", false).apply();
+              stopSelf();
+              super.onRevoke();
+            }
+
+            private void loop(ParcelFileDescriptor t) {
+              final FileInputStream in = new FileInputStream(t.getFileDescriptor());
+              final FileOutputStream out = new FileOutputStream(t.getFileDescriptor());
+              byte[] buf = new byte[32767];
+              try {
+                while (!stop) {
+                  int n = in.read(buf);
+                  if (n < 0) break;
+                  if (n == 0) continue;
+                  handle(Arrays.copyOf(buf, n), n, out);
+                }
+              } catch (Throwable ignored) {
+              }
+              if (!stop) { running = false; stopSelf(); }
+            }
+
+            private void handle(final byte[] p, int n, final FileOutputStream out) {
+              if (n < 28 || (p[0] >> 4) != 4 || p[9] != 17) return;
+              int ihl = (p[0] & 15) * 4;
+              if (ihl < 20 || n < ihl + 8) return;
+              for (int i = 0; i < 4; i++) if (p[16 + i] != FAKE[i]) return;
+              int dport = ((p[ihl + 2] & 255) << 8) | (p[ihl + 3] & 255);
+              if (dport != 53) return;
+              final int sport = ((p[ihl] & 255) << 8) | (p[ihl + 1] & 255);
+              int plen = (((p[ihl + 4] & 255) << 8) | (p[ihl + 5] & 255)) - 8;
+              if (plen < 12 || ihl + 8 + plen > n) return;
+              final byte[] q = Arrays.copyOfRange(p, ihl + 8, ihl + 8 + plen);
+              final byte[] src = Arrays.copyOfRange(p, 12, 16);
+              try {
+                pool.execute(new Runnable() {
+                  public void run() {
+                    byte[] r;
+                    try { r = doh(q); } catch (Throwable e) { r = servfail(q); }
+                    byte[] pk = reply(src, sport, r);
+                    try { synchronized (out) { out.write(pk); } } catch (Throwable ignored) { }
+                  }
+                });
+              } catch (Throwable ignored) { }
+            }
+
+            private static byte[] servfail(byte[] q) {
+              byte[] r = q.clone();
+              r[2] = (byte) (q[2] | 0x80);
+              r[3] = (byte) 0x82;
+              for (int i = 6; i < 12; i++) r[i] = 0;
+              return r;
+            }
+
+            private static byte[] reply(byte[] dst, int dport, byte[] dns) {
+              int total = 28 + dns.length;
+              byte[] r = new byte[total];
+              r[0] = 0x45;
+              r[2] = (byte) (total >> 8); r[3] = (byte) total;
+              r[6] = 0x40;
+              r[8] = 64; r[9] = 17;
+              System.arraycopy(FAKE, 0, r, 12, 4);
+              System.arraycopy(dst, 0, r, 16, 4);
+              int sum = 0;
+              for (int i = 0; i < 20; i += 2) sum += ((r[i] & 255) << 8) | (r[i + 1] & 255);
+              while ((sum >> 16) != 0) sum = (sum & 0xFFFF) + (sum >> 16);
+              sum = ~sum & 0xFFFF;
+              r[10] = (byte) (sum >> 8); r[11] = (byte) sum;
+              r[21] = 53;
+              r[22] = (byte) (dport >> 8); r[23] = (byte) dport;
+              int ul = 8 + dns.length;
+              r[24] = (byte) (ul >> 8); r[25] = (byte) ul;
+              System.arraycopy(dns, 0, r, 28, dns.length);
+              return r;
+            }
+
+            /* ---------- DNS over HTTPS to AdGuard (connects to the IP, sends the real host name as SNI + checks the certificate for it) ---------- */
+            private static final SSLSocketFactory SF = new SniFactory();
+            private static final HostnameVerifier HV = new HostnameVerifier() {
+              public boolean verify(String h, SSLSession s) { return HttpsURLConnection.getDefaultHostnameVerifier().verify(HOST, s); }
+            };
+
+            private static byte[] doh(byte[] q) throws IOException {
+              IOException last = null;
+              for (String ip : IPS) {
+                HttpsURLConnection c = null;
+                try {
+                  c = (HttpsURLConnection) new URL("https://" + ip + "/dns-query").openConnection();
+                  c.setSSLSocketFactory(SF);
+                  c.setHostnameVerifier(HV);
+                  c.setConnectTimeout(4000);
+                  c.setReadTimeout(5000);
+                  c.setRequestMethod("POST");
+                  c.setDoOutput(true);
+                  c.setRequestProperty("Host", HOST);
+                  c.setRequestProperty("Content-Type", "application/dns-message");
+                  c.setRequestProperty("Accept", "application/dns-message");
+                  c.setFixedLengthStreamingMode(q.length);
+                  OutputStream o = c.getOutputStream();
+                  o.write(q);
+                  o.close();
+                  if (c.getResponseCode() != 200) throw new IOException("doh http " + c.getResponseCode());
+                  InputStream in = c.getInputStream();
+                  ByteArrayOutputStream bo = new ByteArrayOutputStream();
+                  byte[] b = new byte[4096];
+                  int r;
+                  while ((r = in.read(b)) > 0) bo.write(b, 0, r);
+                  in.close();
+                  byte[] res = bo.toByteArray();
+                  if (res.length < 12) throw new IOException("short answer");
+                  return res;
+                } catch (IOException e) {
+                  last = e;
+                  if (c != null) { try { c.disconnect(); } catch (Throwable ignored) { } }
+                }
+              }
+              throw last != null ? last : new IOException("doh failed");
+            }
+
+            private static class SniFactory extends SSLSocketFactory {
+              private final SSLSocketFactory d = (SSLSocketFactory) SSLSocketFactory.getDefault();
+              private Socket fix(Socket s) {
+                try {
+                  if (s instanceof SSLSocket) {
+                    SSLSocket ss = (SSLSocket) s;
+                    if (Build.VERSION.SDK_INT >= 24) {
+                      SSLParameters sp = ss.getSSLParameters();
+                      sp.setServerNames(Collections.singletonList(new SNIHostName(HOST)));
+                      ss.setSSLParameters(sp);
+                    } else {
+                      ss.getClass().getMethod("setHostname", String.class).invoke(ss, HOST);
+                    }
+                  }
+                } catch (Throwable ignored) { }
+                return s;
+              }
+              @Override public String[] getDefaultCipherSuites() { return d.getDefaultCipherSuites(); }
+              @Override public String[] getSupportedCipherSuites() { return d.getSupportedCipherSuites(); }
+              @Override public Socket createSocket(Socket s, String h, int p, boolean a) throws IOException { return fix(d.createSocket(s, h, p, a)); }
+              @Override public Socket createSocket(String h, int p) throws IOException { return fix(d.createSocket(h, p)); }
+              @Override public Socket createSocket(String h, int p, InetAddress la, int lp) throws IOException { return fix(d.createSocket(h, p, la, lp)); }
+              @Override public Socket createSocket(InetAddress h, int p) throws IOException { return fix(d.createSocket(h, p)); }
+              @Override public Socket createSocket(InetAddress h, int p, InetAddress la, int lp) throws IOException { return fix(d.createSocket(h, p, la, lp)); }
+            }
+          }
+          ADVEOF
+      - name: Ad block 2/2 (AdBlock.java, MainActivity hooks, manifest)
+        run: |
+          PKG=$(node -p "require('./capacitor.config.json').appId")
+          MAIN=$(find android/app/src/main/java -name MainActivity.java | head -1)
+          DIR=$(dirname "$MAIN")
+          echo "package $PKG;" > "$DIR/AdBlock.java"
+          cat >> "$DIR/AdBlock.java" <<'ABEOF'
+
+          import android.app.Activity;
+          import android.content.Context;
+          import android.content.Intent;
+          import android.net.VpnService;
+          import android.os.Handler;
+          import android.os.Looper;
+          import android.webkit.JavascriptInterface;
+          import androidx.activity.result.ActivityResultLauncher;
+
+          /* JS bridge for the Ad block button (window.AdBlock). */
+          public class AdBlock {
+            public static volatile ActivityResultLauncher<Intent> launcher;
+            private static volatile boolean denied = false;
+            private static Context appCtx;
+            private final Context ctx;
+
+            public AdBlock(Context c) { ctx = c.getApplicationContext(); appCtx = ctx; }
+
+            /* called with the result of Android's "allow VPN" dialog */
+            public static void onResult(int code) {
+              if (code == Activity.RESULT_OK) { denied = false; begin(appCtx); } else denied = true;
+            }
+
+            private static void begin(Context c) {
+              c.getSharedPreferences("adblock", 0).edit().putBoolean("wanted", true).apply();
+              try { c.startService(new Intent(c, AdVpnService.class)); } catch (Throwable ignored) { }
+            }
+
+            @JavascriptInterface public boolean ok() { return true; }
+
+            /* returns "ok" (started), "perm" (Android's permission dialog is showing; poll status()) or "error..." */
+            @JavascriptInterface
+            public String start() {
+              denied = false;
+              try {
+                final Intent i = VpnService.prepare(ctx);
+                if (i == null) { begin(ctx); return "ok"; }
+                new Handler(Looper.getMainLooper()).post(new Runnable() {
+                  public void run() {
+                    try { launcher.launch(i); } catch (Throwable t) { denied = true; }
+                  }
+                });
+                return "perm";
+              } catch (Throwable t) { return "error: " + t; }
+            }
+
+            @JavascriptInterface
+            public void stop() {
+              ctx.getSharedPreferences("adblock", 0).edit().putBoolean("wanted", false).apply();
+              try { ctx.stopService(new Intent(ctx, AdVpnService.class)); } catch (Throwable ignored) { }
+            }
+
+            /* app start: if it was on before and Android has no permission dialog to show, switch it back on quietly */
+            @JavascriptInterface
+            public void resume() {
+              try {
+                if (AdVpnService.running) return;
+                if (!ctx.getSharedPreferences("adblock", 0).getBoolean("wanted", false)) return;
+                if (VpnService.prepare(ctx) == null) begin(ctx);
+              } catch (Throwable ignored) { }
+            }
+
+            @JavascriptInterface
+            public String status() {
+              String e = AdVpnService.lastErr == null ? "" : AdVpnService.lastErr.replace("\\", " ").replace("\"", "'");
+              return "{\"on\":" + AdVpnService.running + ",\"denied\":" + denied + ",\"err\":\"" + e + "\"}";
+            }
+          }
+          ABEOF
+          sed -i '/AnimeDL.picker = mode/a\              AdBlock.launcher = registerForActivityResult(new androidx.activity.result.contract.ActivityResultContracts.StartActivityForResult(), r -> AdBlock.onResult(r.getResultCode()));' "$MAIN"
+          sed -i '/"AnimeDL");/a\              wv.addJavascriptInterface(new AdBlock(this), "AdBlock");' "$MAIN"
+          grep -n "AdBlock" "$MAIN"
+          PKG="$PKG" python3 - <<'PY'
+          import os
+          m = 'android/app/src/main/AndroidManifest.xml'
+          s = open(m).read()
+          if 'AdVpnService' not in s:
+              svc = '<service android:name="%s.AdVpnService" android:permission="android.permission.BIND_VPN_SERVICE" android:foregroundServiceType="specialUse" android:exported="false"><property android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE" android:value="vpn"/><intent-filter><action android:name="android.net.VpnService"/></intent-filter></service>' % os.environ['PKG']
+              s = s.replace('</application>', svc + '</application>')
+              perms = ''
+              for p in ('FOREGROUND_SERVICE', 'FOREGROUND_SERVICE_SPECIAL_USE', 'POST_NOTIFICATIONS'):
+                  if 'android.permission.' + p + '"' not in s:
+                      perms += '<uses-permission android:name="android.permission.' + p + '"/>'
+              s = s.replace('</manifest>', perms + '</manifest>')
+              open(m, 'w').write(s)
+          print('manifest ok')
+          PY
       - name: Build and sign
         run: |
           openssl enc -d -aes-256-cbc -pbkdf2 -in release.keystore.enc -out release.keystore -pass env:KEY_PASS
