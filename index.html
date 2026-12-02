@@ -1625,31 +1625,49 @@ window.momPrivOn=function(){var p=window.__momPriv;if(!p)return false;
      v='d';for(var j=0;j<a.length;j++)v+=(a[j]%36).toString(36)+((a[j]>>3)%36).toString(36);v=v.slice(0,32)}
     try{localStorage.setItem('animeShelfDevId',v)}catch(x){}}
    return v}
-  /* phone model shown in the Devices list (like Facebook / Instagram): found once, kept in the app's storage, sent with the phone id */
+  /* device name shown in the Devices list (like Facebook / Instagram): the real phone model on Android, "Windows PC - Chrome" / "Mac - Safari" / "iPhone" etc. elsewhere.
+     Found once and kept in the app's storage. A generic guess ("Android phone") is never kept, so the real model is looked up again next time. */
   var DNAME='';
-  function devName(){if(DNAME)return DNAME;try{DNAME=localStorage.getItem('animeShelfDevName')||''}catch(x){}return DNAME}
-  /* fallback label when no phone model is found: say what the device really is (phone / tablet / PC + browser), never a blanket 'Android phone' */
-  function devKind(){
-   var ua=navigator.userAgent||'',pf=(navigator.userAgentData&&navigator.userAgentData.platform)||navigator.platform||'',os,br='';
-   if(/iPhone/.test(ua))return'iPhone';
-   if(/iPad/.test(ua)||(/Mac/.test(pf)&&navigator.maxTouchPoints>1))return'iPad';
-   if(/Android/i.test(ua))return/Mobile/i.test(ua)?'Android phone':'Android tablet';
-   os=/Windows/i.test(ua)||/^Win/.test(pf)?'Windows PC':/CrOS/.test(ua)?'Chromebook':/Macintosh|Mac OS/.test(ua)||/^Mac/.test(pf)?'Mac':/Linux|X11/.test(ua)?'Linux PC':'Computer';
-   br=/Edg\//.test(ua)?'Edge':/OPR\/|Opera/.test(ua)?'Opera':/Firefox\//.test(ua)?'Firefox':/Chrome\//.test(ua)?'Chrome':/Safari\//.test(ua)?'Safari':'';
-   return br?os+' ('+br+')':os}
+  function devGeneric(n){return /^(android|ios)?\s*(phone|tablet|device)$/i.test(String(n||'').trim())}
+  function devClean(s){return String(s||'').replace(/[^A-Za-z0-9 .+()\-]/g,'').replace(/\s+/g,' ').trim().slice(0,40)}
+  function devName(){if(DNAME)return DNAME;try{var c=localStorage.getItem('animeShelfDevName')||'';if(c&&!devGeneric(c))DNAME=c}catch(x){}return DNAME}
+  function devBrowser(ua){
+   if(/Edg(e|A|iOS)?\//.test(ua))return'Edge';
+   if(/OPR\/|Opera/.test(ua))return'Opera';
+   if(/SamsungBrowser/.test(ua))return'Samsung Internet';
+   if(/Firefox\/|FxiOS/.test(ua))return'Firefox';
+   if(/Chrome\/|CriOS/.test(ua))return'Chrome';
+   if(/Safari\//.test(ua))return'Safari';
+   return''}
+  function devOS(ua,plat){
+   plat=String(plat||'');
+   if(/Android/i.test(ua)||plat==='Android')return'Android';
+   if(/iPhone|iPod/.test(ua))return'iPhone';
+   if(/iPad/.test(ua)||(/Macintosh/.test(ua)&&(navigator.maxTouchPoints||0)>1))return'iPad';
+   if(/CrOS/.test(ua)||plat==='Chrome OS')return'Chromebook';
+   if(/Windows/i.test(ua)||plat==='Windows')return'Windows PC';
+   if(/Macintosh|Mac OS/i.test(ua)||plat==='macOS')return'Mac';
+   if(/Linux|X11/i.test(ua)||plat==='Linux')return'Linux PC';
+   return''}
   async function devNameFind(){
-   var m='',b='';
+   var m='',b='',os='',ua=navigator.userAgent||'',plat='',cap=null;
    try{var c=window.Capacitor,P=c&&c.Plugins&&c.Plugins.Device;
     if(!P&&c&&c.registerPlugin&&(c.PluginHeaders||[]).some(function(h){return h.name==='Device'}))P=c.registerPlugin('Device');
-    if(P&&P.getInfo){var i=await P.getInfo();m=String(i.model||'');b=String(i.manufacturer||'')}}catch(x){}
-   if(!m){try{var u=navigator.userAgentData;if(u&&u.getHighEntropyValues){var h=await u.getHighEntropyValues(['model']);m=String(h.model||'')}}catch(x){}}
-   if(!m){try{var r=/Android[^;)]*;\s*([^;)]+?)(?:\sBuild\/|[;)])/.exec(navigator.userAgent||'');if(r)m=r[1]}catch(x){}}
-   m=String(m||'').trim();b=String(b||'').trim();
-   if(m==='K'||m==='Android')m='';
-   if(b)b=b.charAt(0).toUpperCase()+b.slice(1);
-   var n=m?((b&&m.toLowerCase().indexOf(b.toLowerCase())!==0)?b+' '+m:m):(b?b+' phone':devKind());
-   return n.replace(/[^A-Za-z0-9 .+()\-]/g,'').replace(/\s+/g,' ').trim().slice(0,40)}
-  (async function(){try{var n=await devNameFind();if(n){DNAME=n;localStorage.setItem('animeShelfDevName',n)}}catch(x){}})();
+    if(P&&P.getInfo){var i=await P.getInfo();m=String(i.model||'');b=String(i.manufacturer||'');cap=String(i.operatingSystem||i.platform||'')}}catch(x){}
+   try{var u=navigator.userAgentData;if(u){plat=String(u.platform||'');
+    if(!m&&u.getHighEntropyValues){var h=await u.getHighEntropyValues(['model','platform']);m=String(h.model||'');if(h.platform)plat=String(h.platform)}}}catch(x){}
+   os=devOS(ua,cap&&/android/i.test(cap)?'Android':(cap&&/ios/i.test(cap)?'iPhone':plat));
+   if(os==='Android'){
+    if(!m){try{var r=/Android[^;)]*;\s*([^;)]+?)(?:\sBuild\/|[;)])/.exec(ua);if(r)m=r[1]}catch(x){}}
+    m=String(m||'').trim();b=String(b||'').trim();
+    if(m==='K'||m==='Android'||/^(Linux|X11)/i.test(m))m='';
+    if(b)b=b.charAt(0).toUpperCase()+b.slice(1);
+    var n=m?((b&&m.toLowerCase().indexOf(b.toLowerCase())!==0)?b+' '+m:m):(b?b+' '+(/Mobile/i.test(ua)?'phone':'tablet'):(/Mobile/i.test(ua)?'Android phone':'Android tablet'));
+    return devClean(n)}
+   if(os==='iPhone'||os==='iPad')return os;
+   if(os){var br=devBrowser(ua);return devClean(br?os+' - '+br:os)}
+   return 'Device'}
+  var DNP=(async function(){try{var n=await devNameFind();if(n){DNAME=n;if(!devGeneric(n))localStorage.setItem('animeShelfDevName',n)}}catch(x){}})();
   function msg(e){
   if(!e)return'Something went wrong.';
   if(e instanceof TypeError)return'Could not reach the server. Check your connection.';
@@ -1664,7 +1682,7 @@ window.momPrivOn=function(){var p=window.__momPriv;if(!p)return false;
   if(o.reveal&&S.reveal)h['X-Reveal-Token']=S.reveal.t;
   var init={method:method,headers:h,cache:'no-store',signal:o.signal};
   try{if(o.body&&o.body.deviceId&&!o.body.legacyDeviceId){var lg0=localStorage.getItem('animeShelfDevLegacy');if(lg0&&lg0!==o.body.deviceId)o.body=Object.assign({},o.body,{legacyDeviceId:lg0})}}catch(x){}
-  try{if(o.body&&o.body.deviceId&&!o.body.deviceName){var dn0=devName();if(dn0)o.body=Object.assign({},o.body,{deviceName:dn0})}}catch(x){}
+  try{if(o.body&&o.body.deviceId&&!o.body.deviceName){if(!devName())await Promise.race([DNP,new Promise(function(r){setTimeout(r,1500)})]);var dn0=devName();if(dn0)o.body=Object.assign({},o.body,{deviceName:dn0})}}catch(x){}
   if(o.body!==undefined){h['Content-Type']='application/json';init.body=JSON.stringify(o.body)}
   var r=await fetch(S.base+path,init),j=null;
   try{j=await r.json()}catch(e){}
