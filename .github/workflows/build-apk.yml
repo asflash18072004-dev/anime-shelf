@@ -2311,6 +2311,197 @@ jobs:
               open(m, 'w').write(x.replace('</application>', r + '</application>'))
           print('disconnect receiver ok')
           PY
+      - name: Data Saver for embedded players (DsvHook.java + assets/dsv.js)
+        run: |
+          PKG=$(node -p "require('./capacitor.config.json').appId")
+          MAIN=$(find android/app/src/main/java -name MainActivity.java | head -1)
+          DIR=$(dirname "$MAIN")
+          mkdir -p android/app/src/main/assets
+          cat > android/app/src/main/assets/dsv.js <<'DSVJS'
+          /* Anime Shelf Data Saver: runs inside every embedded player page while Data Saver is ON.
+             Starts the stream at its lowest quality; if that level fails it climbs to the next one. Best effort, never throws. */
+          (function(){
+           try{
+            var host=location.hostname;
+            if(!host||host==='localhost'||window.__asDsv)return;
+            window.__asDsv=1;
+
+            /* NO SAVED QUALITY while Data Saver is on: players remember the quality you (or this script) picked in their own site storage.
+               Remove those saved values before the player reads them, and keep removing them while the page is open, so nothing stays saved
+               (otherwise a saved quality would override the lowest one now, and stay behind after Data Saver is switched off). */
+            var KEYRE=/(quality|resolution|bitrate|preferred.?level|selected.?level)/i,FLDRE=/^(quality|qualityLabel|selectedQuality|preferredQuality|resolution|videoQuality|currentQuality)$/i;
+            function clearSaved(){
+             [window.localStorage,window.sessionStorage].forEach(function(S){
+              try{
+               var ks=[],i;
+               for(i=0;i<S.length;i++)ks.push(S.key(i));
+               ks.forEach(function(k){
+                try{
+                 if(KEYRE.test(k)){S.removeItem(k);return}
+                 var v=S.getItem(k);
+                 if(!v||v.charAt(0)!=='{'||v.length>20000)return;
+                 var o=JSON.parse(v),ch=0;
+                 if(o&&typeof o==='object')Object.keys(o).forEach(function(f){if(FLDRE.test(f)){delete o[f];ch=1}});
+                 if(ch)S.setItem(k,JSON.stringify(o));
+                }catch(e){}
+               });
+              }catch(e){}
+             });
+            }
+            clearSaved();
+            var cn=0,ct=setInterval(function(){clearSaved();if(++cn>120)clearInterval(ct)},1000);
+            try{addEventListener('pagehide',clearSaved);addEventListener('beforeunload',clearSaved);document.addEventListener('visibilitychange',function(){if(document.hidden)clearSaved()})}catch(e){}
+            function num(s){var m=String(s==null?'':s).match(/(\d{3,4})\s*p?/i);return m?+m[1]:0}
+            var BAD=/^(levelLoadError|levelLoadTimeOut|levelParsingError|levelEmptyError|fragLoadError|fragLoadTimeOut|fragParsingError|fragDecryptError|bufferAddCodecError)$/;
+
+            /* 1) hls.js (when the player page exposes it as window.Hls): pin the lowest level, step up when it fails */
+            function lowHls(o,H){
+             var E=H.Events||{},st={o:null,p:0};
+             o.on(E.MANIFEST_PARSED||'hlsManifestParsed',function(){
+              var L=o.levels||[],ix=[],i;
+              for(i=0;i<L.length;i++)ix.push(i);
+              var v=ix.filter(function(j){return L[j].height>0||L[j].videoCodec||!L[j].audioCodec});
+              if(v.length)ix=v;
+              ix.sort(function(a,b){return((L[a].height||0)-(L[b].height||0))||((L[a].bitrate||0)-(L[b].bitrate||0))||(a-b)});
+              if(ix.length<2)return;
+              st.o=ix;st.p=0;
+              try{o.startLevel=ix[0]}catch(e){}
+              o.currentLevel=ix[0];
+             });
+             o.on(E.ERROR||'hlsError',function(_e,d){
+              if(!st.o||!d||!BAD.test(String(d.details||'')))return;
+              var fl=(d.frag&&d.frag.level!=null)?d.frag.level:(d.level!=null?d.level:st.o[st.p]);
+              if(fl!==st.o[st.p]||st.p+1>=st.o.length)return;
+              st.p++;
+              try{o.currentLevel=st.o[st.p];if(d.fatal)o.startLoad(-1)}catch(e){}
+             });
+            }
+            function wrapHls(H){
+             if(typeof H!=='function'||H.__asw||typeof Proxy==='undefined')return H;
+             var P=new Proxy(H,{construct:function(t,a,nt){
+              var o=Reflect.construct(t,a,nt);
+              try{lowHls(o,H)}catch(e){}
+              return o}});
+             try{H.__asw=1}catch(e){}
+             return P;
+            }
+            var _H=window.Hls;
+            try{
+             Object.defineProperty(window,'Hls',{configurable:true,enumerable:true,get:function(){return _H},set:function(v){_H=wrapHls(v)}});
+             if(_H)_H=wrapHls(_H);
+            }catch(e){}
+
+            /* 2) Plyr: take the lowest quality it offers */
+            var _P=window.Plyr;
+            function wrapPlyr(C){
+             if(typeof C!=='function'||C.__asw||typeof Proxy==='undefined')return C;
+             var P=new Proxy(C,{construct:function(t,a,nt){
+              var p=Reflect.construct(t,a,nt),done=0;
+              try{p.on('canplay',function(){
+               if(done)return;
+               var o=((p.config&&p.config.quality&&p.config.quality.options)||[]).map(Number).filter(function(n){return n>0});
+               if(o.length>1){done=1;p.quality=Math.min.apply(null,o)}})}catch(e){}
+              return p}});
+             try{C.__asw=1}catch(e){}
+             return P;
+            }
+            try{
+             Object.defineProperty(window,'Plyr',{configurable:true,enumerable:true,get:function(){return _P},set:function(v){_P=wrapPlyr(v)}});
+             if(_P)_P=wrapPlyr(_P);
+            }catch(e){}
+
+            /* 3) JW Player and video.js expose an API once they are up: look for ~30 s */
+            var n=0,jwDone=0,vjDone={};
+            var t=setInterval(function(){
+             if(++n>60){clearInterval(t);return}
+             try{
+              if(!jwDone&&window.jwplayer){
+               var p=window.jwplayer(),q=p&&p.getQualityLevels&&p.getQualityLevels();
+               if(q&&q.length>1){
+                var best=-1,bv=1e9;
+                q.forEach(function(x,i){var v=num(x.label);if(v&&v<bv){bv=v;best=i}});
+                if(best>=0){p.setCurrentQuality(best);jwDone=1}}}
+             }catch(e){}
+             try{
+              if(window.videojs&&window.videojs.getPlayers){
+               var all=window.videojs.getPlayers();
+               Object.keys(all).forEach(function(k){
+                var pl=all[k];if(!pl||vjDone[k])return;
+                var tech=pl.tech&&pl.tech({IWillNotUseThisInPlugins:true}),vhs=tech&&tech.vhs,r=vhs&&vhs.representations&&vhs.representations();
+                if(r&&r.length>1){
+                 var low=r.slice().sort(function(a,b){return((a.height||0)-(b.height||0))||((a.bandwidth||0)-(b.bandwidth||0))})[0];
+                 r.forEach(function(x){x.enabled(x===low)});
+                 vjDone[k]=1}})}
+             }catch(e){}
+            },500);
+           }catch(e){}
+          })();
+          DSVJS
+          echo "package $PKG;" > "$DIR/DsvHook.java"
+          cat >> "$DIR/DsvHook.java" <<'DSVJAVA'
+
+          import android.webkit.JavascriptInterface;
+          import android.webkit.WebView;
+          import java.io.ByteArrayOutputStream;
+          import java.io.InputStream;
+          import java.lang.reflect.Method;
+          import java.util.Arrays;
+          import java.util.HashSet;
+          import java.util.Set;
+
+          /* Data Saver for embedded players. The page calls AnimeDsv.set(true/false). While it is true, assets/dsv.js is injected at
+             document start into EVERY frame (embedded player pages included). It is looked up by reflection, so if the WebView or
+             androidx.webkit cannot do it, nothing happens and the app is unaffected. */
+          public class DsvHook {
+            private final WebView wv;
+            private Object handle = null;
+            private boolean on = false;
+
+            public DsvHook(WebView w) { wv = w; }
+
+            @JavascriptInterface
+            public void set(final boolean v) {
+              wv.post(new Runnable() { public void run() { apply(v); } });
+            }
+
+            private String script() throws Exception {
+              InputStream in = wv.getContext().getAssets().open("dsv.js");
+              ByteArrayOutputStream bo = new ByteArrayOutputStream();
+              byte[] b = new byte[4096];
+              int n;
+              while ((n = in.read(b)) > 0) bo.write(b, 0, n);
+              in.close();
+              return bo.toString("UTF-8");
+            }
+
+            private void apply(boolean v) {
+              if (v == on) return;
+              try {
+                if (v) {
+                  Class<?> feat = Class.forName("androidx.webkit.WebViewFeature");
+                  String name = (String) feat.getField("DOCUMENT_START_SCRIPT").get(null);
+                  boolean ok = (Boolean) feat.getMethod("isFeatureSupported", String.class).invoke(null, name);
+                  if (!ok) return;
+                  Class<?> compat = Class.forName("androidx.webkit.WebViewCompat");
+                  Method add = compat.getMethod("addDocumentStartJavaScript", WebView.class, String.class, Set.class);
+                  String js = script();
+                  Object h;
+                  try { h = add.invoke(null, wv, js, new HashSet<String>(Arrays.asList("*"))); }
+                  catch (Throwable t) { h = add.invoke(null, wv, js, new HashSet<String>(Arrays.asList("http://*", "https://*"))); }
+                  handle = h;
+                  on = true;
+                } else {
+                  if (handle != null) Class.forName("androidx.webkit.ScriptHandler").getMethod("remove").invoke(handle);
+                  handle = null;
+                  on = false;
+                }
+              } catch (Throwable t) { }
+            }
+          }
+          DSVJAVA
+          sed -i '/"AnimeDL");/a\              wv.addJavascriptInterface(new DsvHook(wv), "AnimeDsv");' "$MAIN"
+          grep -q 'new DsvHook(wv)' "$MAIN" || { echo "DsvHook line was not added to MainActivity"; exit 1; }
+          grep -n "DsvHook" "$MAIN"
       - name: Build and sign
         run: |
           openssl enc -d -aes-256-cbc -pbkdf2 -in release.keystore.enc -out release.keystore -pass env:KEY_PASS
