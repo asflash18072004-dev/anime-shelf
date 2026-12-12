@@ -2311,6 +2311,64 @@ jobs:
               open(m, 'w').write(x.replace('</application>', r + '</application>'))
           print('disconnect receiver ok')
           PY
+      - name: Ad block 4/4 (Smart mode - disconnect when the app is swiped away from recents)
+        run: |
+          PKG=$(node -p "require('./capacitor.config.json').appId")
+          MAIN=$(find android/app/src/main/java -name MainActivity.java | head -1)
+          DIR=$(dirname "$MAIN")
+          DIR="$DIR" PKG="$PKG" python3 - <<'PY'
+          import os
+          d = os.environ['DIR']
+          pkg = os.environ['PKG']
+
+          # 1) AdBlock.java: JS bridge method setMode("off"|"on"|"smart"), remembered natively
+          f = d + '/AdBlock.java'
+          s = open(f).read()
+          a = '@JavascriptInterface public boolean ok() { return true; }'
+          assert s.count(a) == 1, 'AdBlock.ok() not found'
+          b = a + """
+
+            /* the page tells us which mode is chosen (off / on / smart) */
+            @JavascriptInterface
+            public void setMode(String m) {
+              try { ctx.getSharedPreferences("adblock", 0).edit().putString("mode", m == null ? "off" : m).apply(); } catch (Throwable ignored) { }
+            }"""
+          open(f, 'w').write(s.replace(a, b))
+
+          # 2) AdVpnService.java: Smart mode -> disconnect when the task is removed (swipe from recents)
+          f = d + '/AdVpnService.java'
+          s = open(f).read()
+          a = '/* another VPN app took over, or the user revoked it in Android settings */'
+          assert s.count(a) == 1, 'AdVpnService onRevoke marker not found'
+          b = """/* Smart mode: the app was swiped away from the recents screen -> disconnect right now.
+               "wanted" goes to false too, so Android can not restart the VPN by itself; the page reconnects when the app is opened again. */
+            @Override
+            public void onTaskRemoved(Intent rootIntent) {
+              try {
+                if ("smart".equals(getSharedPreferences("adblock", 0).getString("mode", "off"))) {
+                  getSharedPreferences("adblock", 0).edit().putBoolean("wanted", false).commit();
+                  shutdown();
+                }
+              } catch (Throwable ignored) { }
+              super.onTaskRemoved(rootIntent);
+            }
+
+            """ + a
+          open(f, 'w').write(s.replace(a, b))
+
+          # 3) Manifest: the service must get onTaskRemoved (stopWithTask=false)
+          m = 'android/app/src/main/AndroidManifest.xml'
+          x = open(m).read()
+          a = 'android:name="%s.AdVpnService"' % pkg
+          assert x.count(a) == 1, 'AdVpnService manifest entry not found'
+          if 'android:stopWithTask' not in x[x.index(a):x.index(a) + 200]:
+              x = x.replace(a, a + ' android:stopWithTask="false"')
+          open(m, 'w').write(x)
+          print('smart-on-swipe ok')
+          PY
+          grep -n "setMode" "$DIR/AdBlock.java"
+          grep -n "onTaskRemoved" "$DIR/AdVpnService.java"
+          grep -n "stopWithTask" android/app/src/main/AndroidManifest.xml
       - name: Data Saver for embedded players (DsvHook.java + assets/dsv.js)
         run: |
           PKG=$(node -p "require('./capacitor.config.json').appId")
