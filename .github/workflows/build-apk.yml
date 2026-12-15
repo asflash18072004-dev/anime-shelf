@@ -119,6 +119,8 @@ jobs:
           fi
           grep -q REQUEST_INSTALL_PACKAGES "$M" || sed -i 's#</manifest>#<uses-permission android:name="android.permission.REQUEST_INSTALL_PACKAGES"/></manifest>#' "$M"
           grep -q DownloadService "$M" || sed -i "s#</application>#<service android:name=\"$PKG.DownloadService\" android:exported=\"false\" android:foregroundServiceType=\"dataSync\"/></application>#" "$M"
+          sed -i 's/android:allowBackup="true"/android:allowBackup="false"/' "$M"
+          grep -q 'android:allowBackup' "$M" || sed -i 's/<application/<application android:allowBackup="false"/' "$M"
           cat "$M"
       - name: Episode downloader (AnimeDL.java)
         run: |
