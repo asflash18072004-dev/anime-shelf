@@ -1,0 +1,29 @@
+name: Moment index
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "17 2 * * *"
+permissions:
+  contents: write
+concurrency: moment-index
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install torch==2.6.0 --index-url https://download.pytorch.org/whl/cpu
+      - run: pip install sentence-transformers==3.4.1 numpy
+      - run: python .github/workflows/moment-index.py
+      - name: Publish to the moment-index branch
+        run: |
+          cd out
+          git init -q -b moment-index
+          git config user.name github-actions
+          git config user.email actions@github.com
+          git add -A
+          git commit -qm "Moment index"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${{ github.repository }}" moment-index
