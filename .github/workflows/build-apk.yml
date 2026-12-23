@@ -52,6 +52,7 @@ jobs:
         run: |
           V=$(node -p "require('@capacitor/core/package.json').version.split('.')[0]")
           npm install @capacitor/local-notifications@$V
+          npm install @capawesome-team/capacitor-android-foreground-service@$V
           if [ -f google-services.json ]; then npm install @capacitor/push-notifications@$V; fi
       - name: Web-update plugin (manual mode, no Capgo cloud)
         run: |
@@ -122,6 +123,14 @@ jobs:
           sed -i 's/android:allowBackup="true"/android:allowBackup="false"/' "$M"
           grep -q 'android:allowBackup' "$M" || sed -i 's/<application/<application android:allowBackup="false"/' "$M"
           cat "$M"
+      - name: Moment background search (service + notification icon)
+        run: |
+          M=android/app/src/main/AndroidManifest.xml
+          P=io.capawesome.capacitorjs.plugins.foregroundservice
+          grep -q "$P.AndroidForegroundService" "$M" || sed -i "s#</application>#<receiver android:name=\"$P.NotificationActionBroadcastReceiver\"/><service android:name=\"$P.AndroidForegroundService\" android:foregroundServiceType=\"dataSync\"/></application>#" "$M"
+          grep -q "$P.AndroidForegroundService" "$M" || { echo "Moment service was not added to the manifest"; exit 1; }
+          mkdir -p android/app/src/main/res/drawable
+          echo '<vector xmlns:android="http://schemas.android.com/apk/res/android" android:width="24dp" android:height="24dp" android:viewportWidth="24" android:viewportHeight="24"><path android:fillColor="#FFFFFFFF" android:pathData="M4,4l2,4h3L7,4h2l2,4h3l-2,-4h2l2,4h3L17,4h3c1,0 2,1 2,2v12c0,1 -1,2 -2,2H4c-1,0 -2,-1 -2,-2V6c0,-1 1,-2 2,-2z"/></vector>' > android/app/src/main/res/drawable/ic_stat_moment.xml
       - name: Episode downloader (AnimeDL.java)
         run: |
           PKG=$(node -p "require('./capacitor.config.json').appId")
