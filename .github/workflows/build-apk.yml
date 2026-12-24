@@ -2163,6 +2163,13 @@ jobs:
             }
           }
           ADVEOF
+      - name: Wi-Fi check for the Moment index
+        run: |
+          MAIN=$(find android/app/src/main/java -name MainActivity.java | head -1)
+          sed -i '/"AnimeDL");/a\              wv.addJavascriptInterface(new Object() { @android.webkit.JavascriptInterface public boolean free() { try { android.net.ConnectivityManager c = (android.net.ConnectivityManager) getSystemService("connectivity"); android.net.NetworkCapabilities n = c.getNetworkCapabilities(c.getActiveNetwork()); return n.hasTransport(android.net.NetworkCapabilities.TRANSPORT_WIFI) && !c.isActiveNetworkMetered(); } catch (Exception e) { return false; } } }, "AsNet");' "$MAIN"
+          M=android/app/src/main/AndroidManifest.xml
+          grep -q ACCESS_NETWORK_STATE "$M" || sed -i 's#</manifest>#<uses-permission android:name="android.permission.ACCESS_NETWORK_STATE"/></manifest>#' "$M"
+          grep -q '"AsNet"' "$MAIN"
       - name: Ad block 2/2 (AdBlock.java, MainActivity hooks, manifest)
         run: |
           PKG=$(node -p "require('./capacitor.config.json').appId")
